@@ -9,6 +9,7 @@
 import json
 import unittest
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from websockets.protocol import State
@@ -294,6 +295,36 @@ def _make_service() -> ElevenLabsTTSService:
             speed=0.81,
         ),
     )
+
+
+@pytest.mark.asyncio
+async def test_context_word_recovery_keeps_each_alignment_on_its_own_clock():
+    service = _make_service()
+    service.enable_context_word_recovery()
+    for context_id in ("first", "next"):
+        await service.create_audio_context(context_id)
+
+    async def alignments():
+        for context_id, text in (
+            ("first", "pre"),
+            ("closed", "stale "),
+            ("next", "yes "),
+            ("first", "vious "),
+            ("first", "answer "),
+        ):
+            yield json.dumps({"contextId": context_id, "alignment": _chunk(text)})
+
+    with patch.object(service, "_get_websocket", return_value=alignments()):
+        await service._receive_messages()
+    first = service._audio_contexts["first"]
+    assert [
+        (entry.word, entry.timestamp) for entry in (first.get_nowait(), first.get_nowait())
+    ] == [
+        ("previous", 0),
+        ("answer", pytest.approx(0.9)),
+    ]
+    next_word = service._audio_contexts["next"].get_nowait()
+    assert (next_word.word, next_word.timestamp) == ("yes", 0)
 
 
 @pytest.mark.asyncio

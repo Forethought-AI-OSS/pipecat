@@ -696,10 +696,15 @@ class CartesiaTTSService(WebsocketTTSService):
                 )
                 await self.append_to_audio_context(ctx_id, frame)
             elif msg["type"] == "error":
-                await self.push_frame(TTSStoppedFrame(context_id=ctx_id))
+                if self._context_word_recovery:
+                    # An error may belong to a queued context while another is playing.
+                    await self.remove_audio_context(ctx_id, failed=True)
+                else:
+                    await self.push_frame(TTSStoppedFrame(context_id=ctx_id))
                 await self.stop_all_metrics()
                 await self.push_error(error_msg=f"Error: {msg}")
-                self.reset_active_audio_context()
+                if not self._context_word_recovery:
+                    self.reset_active_audio_context()
             elif msg["type"] == "flush_done":
                 # Cartesia emits flush_done as a per-transcript boundary marker
                 # within a context (e.g. when max_buffer_delay_ms=0 causes the

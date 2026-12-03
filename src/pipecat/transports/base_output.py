@@ -13,6 +13,7 @@ output processing, including frame buffering, mixing, timing, and media streamin
 import asyncio
 import itertools
 import time
+from collections import deque
 from collections.abc import AsyncGenerator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -25,6 +26,7 @@ from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
 from pipecat.audio.utils import create_stream_resampler, is_silence
 from pipecat.frames.frames import (
     AssistantImageRawFrame,
+    AudioSourceSpan,
     BotSpeakingFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
@@ -55,6 +57,56 @@ from pipecat.utils.time import nanoseconds_to_seconds
 BOT_VAD_STOP_SECS = 0.35
 # Only used as a fallback
 BOT_VAD_STOP_FALLBACK_SECS = 3
+
+
+class _AudioSourceBuffer:
+    """Keep source intervals aligned with a buffer consumed in sample frames."""
+
+    def __init__(self, sample_rate: int):
+        self._sample_rate = sample_rate
+        self._position = 0
+        self._spans: deque[AudioSourceSpan] = deque()
+
+    def __bool__(self) -> bool:
+        return bool(self._spans)
+
+    def clear(self) -> None:
+        self._spans.clear()
+        self._position = 0
+
+    def append(self, source: object, pts: int, offset: int, count: int) -> None:
+        if count:
+            self._spans.append(AudioSourceSpan(source, pts, self._position + offset, count))
+
+    def belongs_to(self, source: object, count: int) -> bool:
+        """Whether the entire buffered interval belongs to one source."""
+        return (
+            bool(self._spans)
+            and all(span.source is source for span in self._spans)
+            and sum(
+                span.num_frames - max(0, self._position - span.frame_offset) for span in self._spans
+            )
+            == count
+        )
+
+    def take(self, count: int) -> tuple[AudioSourceSpan, ...]:
+        if not count or not self._spans:
+            return ()
+        start = self._position
+        self._position += count
+        result = []
+        while self._spans and self._spans[0].frame_offset < self._position:
+            span = self._spans[0]
+            first = max(start, span.frame_offset)
+            end = span.frame_offset + span.num_frames
+            pts = span.source_pts + (first - span.frame_offset) * 1_000_000_000 // self._sample_rate
+            result.append(
+                AudioSourceSpan(span.source, pts, first - start, min(self._position, end) - first)
+            )
+            if end > self._position:
+                break
+            self._spans.popleft()
+        return tuple(result)
 
 
 class BaseOutputTransport(FrameProcessor):
@@ -243,6 +295,10 @@ class BaseOutputTransport(FrameProcessor):
         """
         return False
 
+    async def _after_tracked_audio_write(self) -> None:
+        """Allow paced transports to wait after a successful source receipt."""
+        pass
+
     async def write_dtmf(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
         """Write a DTMF tone using the transport's preferred method.
 
@@ -375,6 +431,8 @@ class BaseOutputTransport(FrameProcessor):
         elif isinstance(frame, MixerControlFrame):
             await sender.handle_mixer_control_frame(frame)
         elif isinstance(frame, TTSStoppedFrame):
+            if frame.audio_source is not None:
+                await sender.finish_audio_source(frame)
             await sender.handle_sync_frame(frame)
         elif frame.pts:
             await sender.handle_timed_frame(frame)
@@ -421,6 +479,11 @@ class BaseOutputTransport(FrameProcessor):
 
             # Buffer to keep track of incoming audio.
             self._audio_buffer = bytearray()
+            self._audio_sources = _AudioSourceBuffer(sample_rate)
+            self._resampler_sources = _AudioSourceBuffer(sample_rate)
+            self._last_resampled_source: object | None = None
+            self._resampler_pending_frames = 0
+            self._last_packet_spans: tuple[AudioSourceSpan, ...] = ()
 
             # This will be used to resample incoming audio to the output sample rate.
             self._resampler = create_stream_resampler()
@@ -476,6 +539,10 @@ class BaseOutputTransport(FrameProcessor):
                 frame: The start frame containing initialization parameters.
             """
             self._audio_buffer = bytearray()
+            self._audio_sources.clear()
+            self._resampler_sources.clear()
+            self._last_resampled_source = None
+            self._last_packet_spans = ()
 
             # Create all tasks.
             self._create_video_task()
@@ -541,6 +608,16 @@ class BaseOutputTransport(FrameProcessor):
             Args:
                 _: The start interruption frame (unused).
             """
+            # A sub-packet tail may exist even before the first speaking event.
+            if self._audio_sources:
+                self._audio_buffer.clear()
+                self._audio_sources.clear()
+            if self._last_resampled_source is not None:
+                self._resampler.finish_stream()
+                self._resampler_sources.clear()
+                self._last_resampled_source = None
+            self._last_packet_spans = ()
+
             # Cancel tasks.
             await self._cancel_clock_task()
             await self._cancel_video_task()
@@ -560,6 +637,45 @@ class BaseOutputTransport(FrameProcessor):
             # Let's send a bot stopped speaking if we have to.
             await self._bot_stopped_speaking()
 
+        def _buffer_audio_sources(self, frame: OutputAudioRawFrame, output_frames: int) -> None:
+            offset = len(self._audio_buffer) // (2 * frame.num_channels)
+            if frame.sample_rate == self._sample_rate:
+                if frame.audio_source is not None:
+                    self._audio_sources.append(
+                        frame.audio_source, frame.audio_source_pts, offset, output_frames
+                    )
+                return
+
+            # A streaming resampler can return audio from an earlier input (or
+            # discard its filter history after an idle period). Place this
+            # input on the output timeline using the filter's actual delay.
+            delay = self._resampler.output_delay
+            if delay is None:
+                return
+            # Delay is a rational number of output samples. Work in integer ticks
+            # to match SoXR's half-up rounding at both boundaries of every input.
+            rate = frame.sample_rate
+            delay_ticks = round(delay * rate)
+            start_ticks = output_frames * rate + delay_ticks - frame.num_frames * self._sample_rate
+            start = max(0, (start_ticks + rate // 2) // rate)
+            self._resampler_pending_frames = (delay_ticks + rate // 2) // rate
+            end = output_frames + self._resampler_pending_frames
+            if not start:
+                self._resampler_sources.clear()
+            if frame.audio_source is not None:
+                # Even a fraction of an output sample affects the filter's next write.
+                self._last_resampled_source = frame.audio_source
+                # Locate sample zero of the source on the same output grid, even
+                # when the preceding source ended between two output samples.
+                input_offset = (frame.audio_source_pts * rate + 500_000_000) // 1_000_000_000
+                zero = (start_ticks - input_offset * self._sample_rate + rate // 2) // rate
+                pts = ((start - zero) * 1_000_000_000 + self._sample_rate // 2) // self._sample_rate
+                self._resampler_sources.append(frame.audio_source, pts, start, end - start)
+            for span in self._resampler_sources.take(output_frames):
+                self._audio_sources.append(
+                    span.source, span.source_pts, offset + span.frame_offset, span.num_frames
+                )
+
         async def handle_audio_frame(self, frame: OutputAudioRawFrame):
             """Handle incoming audio frames by buffering and chunking.
 
@@ -575,17 +691,57 @@ class BaseOutputTransport(FrameProcessor):
                 frame.audio, frame.sample_rate, self._sample_rate
             )
 
-            cls = type(frame)
+            if frame.audio_source is not None or self._last_resampled_source is not None:
+                self._buffer_audio_sources(frame, len(resampled) // (2 * frame.num_channels))
+            await self._queue_audio(type(frame), frame.num_channels, resampled)
+
+        async def _queue_audio(
+            self, cls: type[OutputAudioRawFrame], channels: int, resampled: bytes
+        ) -> None:
             self._audio_buffer.extend(resampled)
             while len(self._audio_buffer) >= self._audio_chunk_size:
                 chunk = cls(
                     bytes(self._audio_buffer[: self._audio_chunk_size]),
                     sample_rate=self._sample_rate,
-                    num_channels=frame.num_channels,
+                    num_channels=channels,
                 )
                 chunk.transport_destination = self._destination
+                if self._audio_sources:
+                    chunk.audio_source_spans = self._audio_sources.take(chunk.num_frames)
+                self._last_packet_spans = chunk.audio_source_spans
                 await self._audio_queue.put(chunk)
                 self._audio_buffer = self._audio_buffer[self._audio_chunk_size :]
+
+        async def finish_audio_source(self, frame: TTSStoppedFrame) -> None:
+            """Release a completed source's tail before its serialized stop."""
+            channels = self._params.audio_out_channels
+            width = channels * 2
+            delayed = self._resampler_pending_frames
+            if self._resampler_sources.belongs_to(frame.audio_source, delayed) or (
+                not delayed and self._last_resampled_source is frame.audio_source
+            ):
+                tail = self._resampler.finish_stream()
+                self._last_resampled_source = None
+                if frame.flush_audio:
+                    offset = len(self._audio_buffer) // width
+                    for span in self._resampler_sources.take(len(tail) // width):
+                        self._audio_sources.append(
+                            span.source,
+                            span.source_pts,
+                            offset + span.frame_offset,
+                            span.num_frames,
+                        )
+                    await self._queue_audio(TTSAudioRawFrame, channels, tail)
+                self._resampler_sources.clear()
+            if self._audio_sources.belongs_to(frame.audio_source, len(self._audio_buffer) // width):
+                if frame.flush_audio and any(
+                    span.source is frame.audio_source for span in self._last_packet_spans
+                ):
+                    padding = bytes(self._audio_chunk_size - len(self._audio_buffer))
+                    await self._queue_audio(TTSAudioRawFrame, channels, padding)
+                else:
+                    self._audio_buffer.clear()
+                    self._audio_sources.clear()
 
         async def handle_image_frame(self, frame: OutputImageRawFrame | SpriteFrame):
             """Handle incoming image frames for video output.
@@ -681,7 +837,10 @@ class BaseOutputTransport(FrameProcessor):
 
             # Clean audio buffer (there could be tiny left overs if not multiple
             # to our output chunk size).
-            self._audio_buffer = bytearray()
+            # Tagged tails are retired by their own stop on the input queue.
+            # The audio worker may already be draining another source's stop.
+            if not self._audio_sources:
+                self._audio_buffer.clear()
 
             logger.debug(
                 f"Bot{f' [{self._destination}]' if self._destination else ''} stopped speaking"
@@ -849,6 +1008,8 @@ class BaseOutputTransport(FrameProcessor):
                 # downstream in case anyone else needs it.
                 if push_downstream:
                     await self._transport.push_frame(frame)
+                    if isinstance(frame, OutputAudioRawFrame) and frame.audio_source_spans:
+                        await self._transport._after_tracked_audio_write()
 
         #
         # Video handling

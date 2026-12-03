@@ -377,6 +377,22 @@ class TestProcessWordForcesComplete(unittest.TestCase):
 
 
 class TestForceComplete(unittest.TestCase):
+    def test_interleaved_contexts_recover_only_the_finished_context(self):
+        seq = _seq()
+        for text, context in [("First", "a"), ("Other", "b"), ("sentence", "a")]:
+            seq.register_spoken(_spoken_frame(text), context, _tracker(text), True)
+        seq.register_skipped(_skipped_frame("code"), "b", None)
+        first = seq.process_word("First", 1, "a", match_context=True)
+        recovered = seq.force_complete(1, context_id="a")
+        assert [(f.text, f.context_id) for f in first + recovered] == [
+            ("First", "a"),
+            ("sentence", "a"),
+        ]
+        # Failed B does not produce text; its skipped frame can now be released.
+        assert [f.text for f in seq.force_complete(1, context_id="b", recover_text=False)] == [
+            "code"
+        ]
+
     def test_emits_remaining_text_when_word_dropped(self):
         seq = _seq()
         seq.register_spoken(_spoken_frame("hello world"), "ctx1", _tracker("hello world"), True)

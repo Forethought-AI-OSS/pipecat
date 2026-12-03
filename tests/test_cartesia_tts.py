@@ -4,6 +4,10 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import json
+from unittest.mock import AsyncMock, patch
+
+import pytest
 from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.settings import TTSSettings
 from pipecat.utils.string import TextPartForConcatenation, concatenate_aggregated_text
@@ -109,3 +113,29 @@ def test_cartesia_korean_timestamp_groups_reassemble_with_spaces():
         )
         == "저는 여러분의 AI 어시스턴트입니다."
     )
+
+
+@pytest.mark.asyncio
+async def test_error_for_queued_context_preserves_current_playback():
+    service = CartesiaTTSService(api_key="test", settings=CartesiaTTSService.Settings(voice="test"))
+    service.enable_context_word_recovery()
+    await service.create_audio_context("playing")
+    await service.create_audio_context("queued")
+    service._playing_context_id = "playing"
+
+    async def messages():
+        yield json.dumps({"type": "error", "context_id": "queued"})
+
+    with (
+        patch.object(service, "_get_websocket", return_value=messages()),
+        patch.object(service, "push_error", new_callable=AsyncMock) as report_error,
+        patch.object(service, "push_frame", new_callable=AsyncMock) as push,
+    ):
+        await service._process_messages()
+        report_error.assert_awaited_once()
+        assert service.get_active_audio_context_id() == "playing"
+        assert service._audio_contexts["playing"].empty()
+        await service._handle_audio_context("queued")
+        stop = push.await_args.args[0]
+        assert stop.context_id == "queued"
+        assert not stop.flush_audio

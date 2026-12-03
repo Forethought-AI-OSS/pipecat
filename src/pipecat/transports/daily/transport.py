@@ -16,7 +16,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import CancelledError as FuturesCancelledError
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import aiohttp
@@ -713,6 +713,12 @@ class DailyTransportClient(EventHandler):
             future.set_result(0)
 
         num_frames = await future
+        if frame.audio_source_spans and 0 < num_frames < frame.num_frames:
+            frame.audio_source_spans = tuple(
+                replace(span, num_frames=min(span.num_frames, num_frames - span.frame_offset))
+                for span in frame.audio_source_spans
+                if span.frame_offset < num_frames
+            )
         return num_frames > 0
 
     async def write_video_frame(self, frame: OutputImageRawFrame) -> bool:

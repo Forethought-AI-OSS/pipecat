@@ -42,6 +42,7 @@ from pipecat.frames.frames import (
     AggregatedTextFrame,
     ControlFrame,
     DataFrame,
+    ErrorFrame,
     Frame,
     InterruptionFrame,
     LLMAssistantPushAggregationFrame,
@@ -1596,6 +1597,63 @@ async def test_cjk_two_sentences_no_extra_spaces_in_assembled_context():
         f"  Expected: {expected!r}\n"
         f"  Got:      {assembled!r}"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "completion", ["done", "explicit-stop", "error", "stop-then-error", "disconnect", "timeout"]
+)
+async def test_word_recovery_requires_audio_and_clean_context_completion(completion: str):
+    clean_end = completion in ("done", "explicit-stop")
+
+    class StreamingTTS(MockWebSocketTTSService):
+        async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
+            if text.strip() == "Audio arrived.":
+                yield TTSAudioRawFrame(_FAKE_AUDIO, _SAMPLE_RATE, 1)
+                await self.add_word_timestamps([("Audio", 0.0), ("arrived.", 0.01)])
+            elif clean_end:
+                yield TTSAudioRawFrame(_FAKE_AUDIO, _SAMPLE_RATE, 1)
+                if completion == "explicit-stop":
+                    yield TTSStoppedFrame(context_id=context_id)
+                await self.remove_audio_context(context_id)
+            elif completion == "error":
+                await self.remove_audio_context(context_id, failed=True)
+            elif completion == "stop-then-error":
+                yield TTSStoppedFrame(context_id=context_id)
+                yield ErrorFrame("provider failed")
+                await self.remove_audio_context(context_id)
+            elif completion == "disconnect":
+                # Disconnect ends synthesis without a successful provider EOF.
+                self._playing_context_id = context_id
+                await self.remove_active_audio_context()
+            yield None
+
+    tts = StreamingTTS(stop_frame_timeout_s=0.1)
+    tts.enable_context_word_recovery()
+    down, _ = await run_test(
+        tts,
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            AggregatedTextFrame("Audio arrived.", "sentence"),
+            AggregatedTextFrame("Remaining text.", "sentence"),
+            LLMFullResponseEndFrame(),
+        ],
+    )
+    words = [frame for frame in down if isinstance(frame, TTSTextFrame)]
+    expected = [("Audio", 0), ("arrived.", 10_000_000)]
+    if clean_end:
+        expected.append(("Remaining text.", None))
+    assert [(frame.text, frame.word_start_time_ns) for frame in words] == expected
+    flushes = [
+        frame.context_id
+        for frame in down
+        if isinstance(frame, TTSStoppedFrame) and frame.flush_audio
+    ]
+    assert flushes == ([words[0].context_id] if clean_end else [])
+    assert {frame.context_id for frame in down if isinstance(frame, TTSAudioRawFrame)} == {
+        words[0].context_id
+    }
+    assert words[0].context_id is not None
 
 
 if __name__ == "__main__":

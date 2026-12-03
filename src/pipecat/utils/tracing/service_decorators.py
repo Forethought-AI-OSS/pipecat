@@ -318,14 +318,14 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
                 except Exception as e:
                     logging.warning(f"Error recording TTS ttfb from MetricsFrame: {e}")
 
-            async def traced_remove_audio_context(context_id):
+            async def traced_remove_audio_context(context_id, **kwargs):
                 entry = service._tts_spans.pop(context_id, None)
                 if entry:
                     try:
                         entry["span"].end()
                     except Exception as e:
                         logging.warning(f"Error closing TTS span: {e}")
-                return await orig_remove(context_id)
+                return await orig_remove(context_id, **kwargs)
 
             async def traced_on_audio_context_completed(context_id):
                 end_tts_span(service, context_id)

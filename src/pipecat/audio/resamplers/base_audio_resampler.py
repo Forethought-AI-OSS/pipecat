@@ -25,6 +25,15 @@ class BaseAudioResampler(ABC):
     different sample rates.
     """
 
+    @property
+    def output_delay(self) -> float | None:
+        """Return buffered output sample frames, or None when unknown."""
+        return None
+
+    def finish_stream(self) -> bytes:
+        """Return the filter's remaining output and start a fresh stream."""
+        return b""
+
     @abstractmethod
     async def resample(self, audio: bytes, in_rate: int, out_rate: int) -> bytes:
         """Resamples the given audio data to a different sample rate.

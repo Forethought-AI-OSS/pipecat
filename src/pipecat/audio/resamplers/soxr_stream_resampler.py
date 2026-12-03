@@ -55,6 +55,18 @@ class SOXRStreamAudioResampler(BaseAudioResampler):
         self._last_resample_time: float = 0
         self._soxr_stream: soxr.ResampleStream | None = None
 
+    @property
+    def output_delay(self) -> float:
+        """Return output sample frames still held by the streaming filter."""
+        return self._soxr_stream.delay() if self._soxr_stream is not None else 0.0
+
+    def finish_stream(self) -> bytes:
+        """Flush delayed samples through the filter and reset its history."""
+        if self._soxr_stream is None:
+            return b""
+        stream, self._soxr_stream = self._soxr_stream, None
+        return stream.resample_chunk(np.empty(0, dtype=np.int16), last=True).tobytes()
+
     def _initialize(self, in_rate: float, out_rate: float):
         self._in_rate = in_rate
         self._out_rate = out_rate

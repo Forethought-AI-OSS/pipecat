@@ -6,6 +6,7 @@
 
 """Ordered sequencer for AggregatedTextFrame slots through TTS processing."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from loguru import logger
@@ -140,6 +141,8 @@ class AggregatedFrameSequencer:
         pts: int,
         context_id: str | None,
         includes_inter_frame_spaces: bool = False,
+        *,
+        match_context: bool = False,
     ) -> list[Frame]:
         """Process one word-timestamp event and return frames to push downstream.
 
@@ -158,17 +161,20 @@ class AggregatedFrameSequencer:
             context_id: TTS context ID from the word-timestamp event.
             includes_inter_frame_spaces: Stamped onto the emitted TTSTextFrame so
                 downstream consumers know not to inject extra spaces between frames.
+            match_context: Match only slots registered for the supplied audio context.
 
         Returns:
             Ordered list of frames (TTSTextFrame and/or AggregatedTextFrame) to push.
         """
-        active = self._get_active_slot()
+        scope = context_id if match_context else None
+        slots = self._active_slots(scope)
+        active = next(slots, None)
         is_complete = False
         raw_overflow_word = None
 
         if active and active.tracker:
             if not active.tracker.word_belongs_here(word):
-                next_slot = self._get_next_active_slot(active)
+                next_slot = next(slots, None)
                 word_fits_next = (
                     next_slot is not None
                     and next_slot.tracker is not None
@@ -221,7 +227,7 @@ class AggregatedFrameSequencer:
             frames.extend(self.flush(last_word_pts=pts))
             if raw_overflow_word:
                 logger.debug(f"{self._name} Emitting overflow word '{raw_overflow_word}'")
-                frames.extend(self._process_overflow(raw_overflow_word, pts))
+                frames.extend(self._process_overflow(raw_overflow_word, pts, scope))
 
         return frames
 
@@ -272,7 +278,9 @@ class AggregatedFrameSequencer:
                 break  # spoken but not yet complete — wait
         return frames
 
-    def force_complete(self, last_word_pts: int) -> list[Frame]:
+    def force_complete(
+        self, last_word_pts: int, *, context_id: str | None = None, recover_text: bool = True
+    ) -> list[Frame]:
         """Force-complete all incomplete spoken slots and flush skipped frames.
 
         Called at the end of an audio context to handle TTS providers that silently drop
@@ -283,6 +291,8 @@ class AggregatedFrameSequencer:
         Args:
             last_word_pts: PTS of the last received word frame, used as the PTS for
                 force-completed frames and forwarded to :meth:`flush`.
+            context_id: Complete only slots belonging to this context when supplied.
+            recover_text: Emit missing words. Disable when synthesis stopped before completion.
 
         Returns:
             Combined list of TTSTextFrames (for incomplete spoken slots) and
@@ -290,8 +300,12 @@ class AggregatedFrameSequencer:
         """
         frames: list[Frame] = []
         for slot in self._slots:
-            if slot.spoken and not slot.complete:
-                if slot.tracker:
+            if (
+                slot.spoken
+                and not slot.complete
+                and (context_id is None or slot.context_id == context_id)
+            ):
+                if recover_text and slot.tracker:
                     remaining_text = slot.tracker.get_remaining_tts_text()
                     raw_remaining = slot.tracker.get_remaining_llm_text()
                     if raw_remaining and remaining_text and remaining_text not in raw_remaining:
@@ -327,23 +341,16 @@ class AggregatedFrameSequencer:
     # Internal helpers
     # -------------------------------------------------------------------------
 
-    def _get_active_slot(self) -> _AggregatedFrameSlot | None:
-        """Return the first incomplete spoken slot that has a tracker."""
-        return next(
-            (s for s in self._slots if s.spoken and not s.complete and s.tracker is not None),
-            None,
+    def _active_slots(self, context_id: str | None) -> Iterator[_AggregatedFrameSlot]:
+        """Yield pending word-tracked slots in input order for this context."""
+        return (
+            slot
+            for slot in self._slots
+            if slot.spoken
+            and not slot.complete
+            and slot.tracker is not None
+            and (context_id is None or slot.context_id == context_id)
         )
-
-    def _get_next_active_slot(self, current: _AggregatedFrameSlot) -> _AggregatedFrameSlot | None:
-        """Return the first incomplete spoken slot with a tracker after *current*."""
-        found = False
-        for s in self._slots:
-            if s is current:
-                found = True
-                continue
-            if found and s.spoken and not s.complete and s.tracker is not None:
-                return s
-        return None
 
     def _build_word_frame(
         self,
@@ -366,10 +373,12 @@ class AggregatedFrameSequencer:
         frame.includes_inter_frame_spaces = includes_inter_frame_spaces
         return frame
 
-    def _process_overflow(self, raw_overflow_word: str, pts: int) -> list[Frame]:
+    def _process_overflow(
+        self, raw_overflow_word: str, pts: int, context_id: str | None
+    ) -> list[Frame]:
         """Feed an overflow suffix into the next active slot and return resulting frames."""
         frames: list[Frame] = []
-        next_active = self._get_active_slot()
+        next_active = next(self._active_slots(context_id), None)
         if not next_active or not next_active.tracker:
             return frames
         overflow_complete = next_active.tracker.add_word_and_check_complete(raw_overflow_word)

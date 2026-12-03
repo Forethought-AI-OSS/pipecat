@@ -139,6 +139,7 @@ class TTSService(AIService):
     _settings: TTSSettings
 
     _CONTEXT_KEEPALIVE = object()
+    _CONTEXT_FAILED = object()
 
     def __init__(
         self,
@@ -274,6 +275,7 @@ class TTSService(AIService):
 
         self._text_aggregation_mode: TextAggregationMode = text_aggregation_mode
         self._push_text_frames: bool = push_text_frames
+        self._context_word_recovery = False
         self._push_stop_frames: bool = push_stop_frames
         self._push_start_frame: bool = push_start_frame
         self._stop_frame_timeout_s: float = stop_frame_timeout_s
@@ -361,6 +363,15 @@ class TTSService(AIService):
 
         # Whether the TTS process is currently yielding audio frames synchronously.
         self._is_yielding_frames_synchronously = False
+
+    def enable_context_word_recovery(self) -> None:
+        """Recover missing words only for audio contexts that finish successfully.
+
+        Configure before starting the service. In this mode, provider alignments
+        are matched within their own context and carry a context-relative word
+        start time. Empty, failed and timed-out streams do not supply missing text.
+        """
+        self._context_word_recovery = True
 
     @property
     def _is_streaming_tokens(self) -> bool:
@@ -1210,6 +1221,11 @@ class TTSService(AIService):
                 the resulting tokens are clean word strings, so ``includes_inter_frame_spaces``
                 should be left False (its default).
         """
+        if self._context_word_recovery:
+            if context_id is None and len(self._audio_contexts) == 1:
+                context_id = next(iter(self._audio_contexts))
+            if context_id is None or not self.audio_context_available(context_id):
+                return
         if pre_merge_tokens:
             word_times = merge_punct_tokens(word_times)
 
@@ -1258,9 +1274,15 @@ class TTSService(AIService):
                 # Build TTSTextFrame(s) for this word token, advancing the active
                 # slot's tracker and flushing any skipped frames now unblocked.
                 for f in self._aggregated_frame_sequencer.process_word(
-                    word, pts, context_id, includes_inter_frame_spaces
+                    word,
+                    pts,
+                    context_id,
+                    includes_inter_frame_spaces,
+                    match_context=self._context_word_recovery,
                 ):
                     if isinstance(f, TTSTextFrame):
+                        if self._context_word_recovery:
+                            f.word_start_time_ns = ts_ns
                         self._word_last_pts = f.pts
                     await self.push_frame(f)
 
@@ -1311,13 +1333,14 @@ class TTSService(AIService):
         else:
             logger.debug(f"{self} unable to append audio to context {context_id}")
 
-    async def remove_audio_context(self, context_id: str | None):
+    async def remove_audio_context(self, context_id: str | None, *, failed: bool = False):
         """Remove an existing audio context.
 
         Args:
             context_id: The context to remove. ``None`` is accepted as a
                 no-op (logged) so callers can pass through values from
                 ``get_active_audio_context_id()`` without an explicit guard.
+            failed: The provider aborted this context before completing synthesis.
         """
         if not context_id:
             logger.debug(f"{self} unable to remove audio context: no context ID provided")
@@ -1327,7 +1350,10 @@ class TTSService(AIService):
             # None. Once we reach None while handling audio we know we can
             # safely remove the context.
             logger.trace(f"{self} marking audio context {context_id} for deletion")
-            await self.append_to_audio_context(context_id, None)
+            if failed and self._context_word_recovery:
+                await self._audio_contexts[context_id].put(self._CONTEXT_FAILED)
+            else:
+                await self.append_to_audio_context(context_id, None)
         else:
             logger.warning(f"{self} unable to remove context {context_id}")
 
@@ -1361,9 +1387,12 @@ class TTSService(AIService):
         return self._playing_context_id or self._turn_context_id
 
     async def remove_active_audio_context(self):
-        """Remove the active audio context."""
+        """Release the active context during provider disconnect."""
         if self._playing_context_id:
-            await self.remove_audio_context(self._playing_context_id)
+            if self._context_word_recovery:
+                await self.remove_audio_context(self._playing_context_id, failed=True)
+            else:
+                await self.remove_audio_context(self._playing_context_id)
             self.reset_active_audio_context()
 
     def reset_active_audio_context(self):
@@ -1447,14 +1476,13 @@ class TTSService(AIService):
             frame.pts = self._word_last_pts
             await self.push_frame(frame)
 
-    async def _apply_force_complete(self):
-        """Force-complete all incomplete spoken slots and push any unblocked skipped frames.
-
-        Called at end-of-context to handle TTS providers that silently drop word-timestamp
-        events. Emits a TTSTextFrame for any remaining unspoken text, then flushes skipped
-        frames that were blocked by those incomplete slots.
-        """
-        for f in self._aggregated_frame_sequencer.force_complete(self._word_last_pts):
+    async def _apply_force_complete(self, context_id: str, *, recover_text: bool):
+        """Retire the drained context's slots, optionally recovering missing words."""
+        for f in self._aggregated_frame_sequencer.force_complete(
+            self._word_last_pts,
+            context_id=context_id if self._context_word_recovery else None,
+            recover_text=recover_text or not self._context_word_recovery,
+        ):
             if isinstance(f, TTSTextFrame):
                 self._word_last_pts = f.pts
             await self.push_frame(f)
@@ -1462,17 +1490,24 @@ class TTSService(AIService):
     async def _handle_audio_context(self, context_id: str):
         """Process items from an audio context queue until it is exhausted."""
         queue = self._audio_contexts[context_id]
-        running = True
         timestamps_started = False
         should_push_stop_frame = False
-        while running:
+        clean_end = False
+        pending_stop: TTSStoppedFrame | None = None
+        failed = False
+        sentence_audio = False
+        while True:
             try:
                 frame = await asyncio.wait_for(queue.get(), timeout=self._stop_frame_timeout_s)
                 if frame is TTSService._CONTEXT_KEEPALIVE:
                     # Context is still in use, reset the timeout.
                     continue
+                elif frame is self._CONTEXT_FAILED:
+                    should_push_stop_frame = True
+                    break
                 elif frame is None:
-                    running = False
+                    clean_end = True
+                    break
                 elif isinstance(frame, _WordTimestampEntry):
                     # Route word timestamps through _add_word_timestamps so they are
                     # processed in playback order alongside audio frames.
@@ -1483,6 +1518,12 @@ class TTSService(AIService):
                     )
                     continue
                 elif isinstance(frame, TTSAudioRawFrame):
+                    if self._context_word_recovery:
+                        if not frame.audio:
+                            continue
+                        if frame.context_id is None:
+                            frame.context_id = context_id
+                        sentence_audio = True
                     # Set the word-timestamp baseline once, on the first audio chunk.
                     if not timestamps_started:
                         await self.stop_ttfb_metrics()
@@ -1490,33 +1531,53 @@ class TTSService(AIService):
                         timestamps_started = True
 
                 if frame:
+                    if (
+                        self._context_word_recovery
+                        and self._push_text_frames
+                        and isinstance(frame, TTSTextFrame)
+                    ):
+                        # A sentence-based provider echoes its input after synthesis,
+                        # including when that particular request failed or was silent.
+                        if not sentence_audio:
+                            continue
+                        sentence_audio = False
                     if isinstance(frame, TTSStartedFrame):
                         should_push_stop_frame = self._push_stop_frames
                     elif isinstance(frame, TTSStoppedFrame):
-                        # Checking if we have any remaining spoken slots before pushing the TTSStoppedFrame
-                        await self._apply_force_complete()
-
+                        if self._context_word_recovery:
+                            # Providers can yield a stop immediately before reporting an error.
+                            # Finalize the words and tail together when the queue ends.
+                            pending_stop = frame
+                            continue
+                        await self._apply_force_complete(context_id, recover_text=True)
                         should_push_stop_frame = False
                         # Setting the last word timestamp as the TTSStoppedFrame PTS
                         if not frame.pts:
                             frame.pts = self._word_last_pts
 
                     if isinstance(frame, ErrorFrame):
+                        failed = True
+                        sentence_audio = False
                         await self.push_error_frame(frame)
                     else:
                         await self.push_frame(frame)
             except TimeoutError:
                 # We didn't get audio, so let's consider this context finished.
                 logger.trace(f"{self} time out on audio context {context_id}")
-                if should_push_stop_frame and self._push_stop_frames:
+                if should_push_stop_frame and not self._context_word_recovery:
                     await self.push_frame(TTSStoppedFrame(context_id=context_id))
                     should_push_stop_frame = False
                 break
 
-        await self._apply_force_complete()
-
-        if should_push_stop_frame and self._push_stop_frames:
-            await self.push_frame(TTSStoppedFrame(context_id=context_id))
+        completed_audio = clean_end and timestamps_started and not failed
+        await self._apply_force_complete(context_id, recover_text=completed_audio)
+        flush_audio = self._context_word_recovery and completed_audio
+        if pending_stop or should_push_stop_frame or flush_audio:
+            stop = pending_stop or TTSStoppedFrame(context_id=context_id)
+            stop.flush_audio = flush_audio
+            if pending_stop and not stop.pts:
+                stop.pts = self._word_last_pts
+            await self.push_frame(stop)
 
         await self._maybe_reset_word_timestamps()
 

@@ -13,6 +13,7 @@ with support for streaming audio, word timestamps, and voice customization.
 import asyncio
 import base64
 import json
+from collections import defaultdict
 from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass, field
 from typing import (
@@ -392,6 +393,13 @@ def calculate_word_times(
     return (word_times, new_partial_word, new_partial_word_start_time)
 
 
+@dataclass
+class _AlignmentClock:
+    cumulative_time: float = 0.0
+    partial_word: str = ""
+    partial_word_start_time: float = 0.0
+
+
 class ElevenLabsTTSService(WebsocketTTSService):
     """ElevenLabs WebSocket-based TTS service with word timestamps.
 
@@ -599,10 +607,9 @@ class ElevenLabsTTSService(WebsocketTTSService):
         self._voice_settings = self._set_voice_settings()
         self._pronunciation_dictionary_locators = _pronunciation_dictionary_locators
 
-        self._cumulative_time = 0
-        # Track partial words that span across alignment chunks
-        self._partial_word = ""
-        self._partial_word_start_time = 0.0
+        self._alignment_clocks: defaultdict[str | None, _AlignmentClock] = defaultdict(
+            _AlignmentClock
+        )
         self._alignment_started_context_ids: set[str | None] = set()
 
         # Context IDs whose context-init has been sent, so the keepalive knows
@@ -834,9 +841,7 @@ class ElevenLabsTTSService(WebsocketTTSService):
                 await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
 
     def _reset_alignment_state(self, context_id: str):
-        self._cumulative_time = 0.0
-        self._partial_word = ""
-        self._partial_word_start_time = 0.0
+        self._alignment_clocks.pop(context_id if self._context_word_recovery else None, None)
         self._alignment_started_context_ids.discard(context_id)
         self._context_init_sent.discard(context_id)
 
@@ -867,6 +872,9 @@ class ElevenLabsTTSService(WebsocketTTSService):
             msg = json.loads(message)
 
             received_ctx_id = msg.get("contextId")
+            if self._context_word_recovery and not self.audio_context_available(received_ctx_id):
+                # Late audio and alignments from an interrupted context have no consumer.
+                continue
 
             # Handle final messages first, regardless of context availability
             if msg.get("isFinal") is True:
@@ -891,19 +899,24 @@ class ElevenLabsTTSService(WebsocketTTSService):
                 prefer_normalized=bool(self._pronunciation_dictionary_locators),
             )
             if raw_alignment:
+                clock = self._alignment_clocks[
+                    received_ctx_id if self._context_word_recovery else None
+                ]
                 alignment = _strip_utterance_leading_spaces(
                     raw_alignment,
                     ("chars", "charStartTimesMs", "charDurationsMs"),
                     received_ctx_id not in self._alignment_started_context_ids,
                 )
                 self._alignment_started_context_ids.add(received_ctx_id)
-                word_times, self._partial_word, self._partial_word_start_time = (
-                    calculate_word_times(
-                        alignment,
-                        self._cumulative_time,
-                        self._partial_word,
-                        self._partial_word_start_time,
-                    )
+                (
+                    word_times,
+                    clock.partial_word,
+                    clock.partial_word_start_time,
+                ) = calculate_word_times(
+                    alignment,
+                    clock.cumulative_time,
+                    clock.partial_word,
+                    clock.partial_word_start_time,
                 )
 
                 if word_times:
@@ -919,7 +932,8 @@ class ElevenLabsTTSService(WebsocketTTSService):
                         ),
                     )
 
-                    # Calculate the actual end time of this audio chunk
+                if word_times or self._context_word_recovery:
+                    # A chunk can also end mid-word without emitting a completed word.
                     char_start_times_ms = alignment.get("charStartTimesMs", [])
                     char_durations_ms = alignment.get("charDurationsMs", [])
 
@@ -927,10 +941,10 @@ class ElevenLabsTTSService(WebsocketTTSService):
                         # End time = start time of last character + duration of last character
                         chunk_end_time_ms = char_start_times_ms[-1] + char_durations_ms[-1]
                         chunk_end_time_seconds = chunk_end_time_ms / 1000.0
-                        self._cumulative_time += chunk_end_time_seconds
-                    else:
+                        clock.cumulative_time += chunk_end_time_seconds
+                    elif word_times:
                         # Fallback: use the last word's start time (current behavior)
-                        self._cumulative_time = word_times[-1][1]
+                        clock.cumulative_time = word_times[-1][1]
                         logger.warning(
                             "_receive_messages: using fallback timing method - consider investigating alignment data structure"
                         )
@@ -1003,9 +1017,7 @@ class ElevenLabsTTSService(WebsocketTTSService):
                     await self.create_audio_context(context_id)
                     await self.start_ttfb_metrics()
                     yield TTSStartedFrame(context_id=context_id)
-                    self._cumulative_time = 0
-                    self._partial_word = ""
-                    self._partial_word_start_time = 0.0
+                    self._reset_alignment_state(context_id)
 
                     # Initialize context with voice settings and pronunciation dictionaries
                     msg: dict[str, Any] = {"text": " ", "context_id": context_id}

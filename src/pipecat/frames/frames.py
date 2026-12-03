@@ -187,6 +187,23 @@ class ImageRawFrame:
 #
 
 
+@dataclass(frozen=True)
+class AudioSourceSpan:
+    """Local source of a contiguous range in an output audio packet.
+
+    Parameters:
+        source: Opaque source token supplied on input audio.
+        source_pts: Nanosecond offset of the first sample in that source.
+        frame_offset: Offset in sample frames within this packet.
+        num_frames: Number of sample frames at the packet's sample rate.
+    """
+
+    source: object
+    source_pts: int
+    frame_offset: int
+    num_frames: int
+
+
 @dataclass
 class OutputAudioRawFrame(DataFrame, AudioRawFrame):
     """Audio data frame for output to transport.
@@ -194,7 +211,18 @@ class OutputAudioRawFrame(DataFrame, AudioRawFrame):
     A chunk of raw audio that will be played by the output transport. If the
     transport supports multiple audio destinations (e.g. multiple audio tracks)
     the destination name can be specified in transport_destination.
+
+    Set `audio_source` and `audio_source_pts` (nanoseconds) to identify
+    this input's position in a local audio stream. Downstream of the output
+    transport, `audio_source_spans` identifies the ranges written from tagged
+    inputs. Transport-generated audio, such as idle mixer output, has no source.
     """
+
+    audio_source: object | None = field(default=None, init=False, repr=False, compare=False)
+    audio_source_pts: int = field(default=0, init=False, repr=False, compare=False)
+    audio_source_spans: tuple[AudioSourceSpan, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
 
     def __post_init__(self):
         super().__post_init__()
@@ -406,9 +434,12 @@ class TTSTextFrame(AggregatedTextFrame):
 
     Parameters:
         context_id: Unique identifier for the TTS context that generated this text.
+        word_start_time_ns: Provider word offset from this context's first audio, in nanoseconds.
+            None for text without a provider alignment.
     """
 
     context_id: str | None = None
+    word_start_time_ns: int | None = None
 
 
 @dataclass
@@ -1846,9 +1877,14 @@ class TTSStoppedFrame(ControlFrame):
 
     Parameters:
         context_id: Unique identifier for this TTS context.
+        audio_source: Local source token from the audio frames ending here.
+        flush_audio: Allow the transport to write the source's final partial
+            packet when synthesis completed normally.
     """
 
     context_id: str | None = None
+    audio_source: object | None = field(default=None, init=False, repr=False, compare=False)
+    flush_audio: bool = field(default=False, init=False)
 
 
 @dataclass

@@ -19,7 +19,7 @@ import wave
 from collections.abc import Awaitable, Callable
 
 from loguru import logger
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from pipecat.frames.frames import (
     CancelFrame,
@@ -60,12 +60,18 @@ class FastAPIWebsocketParams(TransportParams):
         session_timeout: Session timeout in seconds, None for no timeout.
         fixed_audio_packet_size: Optional fixed-size packetization for raw PCM audio payloads.
             Useful when the remote WebSocket media endpoint requires strict audio framing.
+        close_on_stop: Close the socket when the transport stops. Set to False
+            when the application owns the connection after media stops.
+        audio_out_drain_timeout: Maximum seconds without a successful media write while
+            draining output on stop, or None to wait for the entire queue.
     """
 
     add_wav_header: bool = False
     serializer: FrameSerializer | None = None
     session_timeout: int | None = None
     fixed_audio_packet_size: int | None = None
+    close_on_stop: bool = True
+    audio_out_drain_timeout: float | None = Field(default=None, gt=0)
 
 
 class FastAPIWebsocketCallbacks(BaseModel):
@@ -109,17 +115,25 @@ class FastAPIWebsocketClient:
     with support for both binary and text message types.
     """
 
-    def __init__(self, websocket: WebSocket, callbacks: FastAPIWebsocketCallbacks):
+    def __init__(
+        self,
+        websocket: WebSocket,
+        callbacks: FastAPIWebsocketCallbacks,
+        *,
+        close_on_stop: bool = True,
+    ):
         """Initialize the WebSocket client.
 
         Args:
             websocket: The FastAPI WebSocket connection.
             callbacks: Event callback functions.
+            close_on_stop: Close the underlying socket when the last transport stops.
         """
         self._websocket = websocket
         self._closing = False
         self._callbacks = callbacks
         self._leave_counter = 0
+        self._close_on_stop = close_on_stop
 
     async def setup(self, _: StartFrame):
         """Set up the WebSocket client.
@@ -137,11 +151,14 @@ class FastAPIWebsocketClient:
         """
         return _WebSocketMessageIterator(self._websocket)
 
-    async def send(self, data: str | bytes):
+    async def send(self, data: str | bytes) -> bool:
         """Send data through the WebSocket connection.
 
         Args:
             data: The data to send (string or bytes).
+
+        Returns:
+            Whether the connected socket accepted the data.
         """
         try:
             if self._can_send():
@@ -149,10 +166,12 @@ class FastAPIWebsocketClient:
                     await self._websocket.send_bytes(data)
                 else:
                     await self._websocket.send_text(data)
+                return True
         except Exception as e:
             logger.warning(
                 f"{self} exception sending data: {e.__class__.__name__} ({e}), application_state: {self._websocket.application_state}"
             )
+        return False
 
     async def disconnect(self):
         """Disconnect the WebSocket client."""
@@ -162,6 +181,8 @@ class FastAPIWebsocketClient:
 
         if self.is_connected and not self.is_closing:
             self._closing = True
+            if not self._close_on_stop:
+                return
             try:
                 await self._websocket.close()
             except Exception as e:
@@ -365,6 +386,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
         # computed on StartFrame.
         self._send_interval = 0
         self._next_send_time = 0
+        self._drain_timer: asyncio.Timeout | None = None
 
         # Buffer for optional protocol-level audio packetization.
         # Some serializers may emit arbitrarily sized raw PCM payloads, while
@@ -402,8 +424,19 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
         Args:
             frame: The end frame signaling transport shutdown.
         """
-        await super().stop(frame)
-        await self._write_frame(frame)
+        timeout = asyncio.timeout(self._params.audio_out_drain_timeout)
+        try:
+            async with timeout:
+                self._drain_timer = timeout
+                await super().stop(frame)
+                await self._write_frame(frame)
+        except TimeoutError:
+            if not timeout.expired():
+                raise
+            logger.warning(f"{self}: timed out draining output")
+            await super().cancel(CancelFrame())
+        finally:
+            self._drain_timer = None
         await self._client.disconnect()
 
     async def cancel(self, frame: CancelFrame):
@@ -460,6 +493,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
         if self._client.is_closing or not self._client.is_connected:
             return False
 
+        input_frame = frame
         frame = OutputAudioRawFrame(
             audio=frame.audio,
             sample_rate=self.sample_rate,
@@ -480,20 +514,40 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
                 )
                 frame = wav_frame
 
-        await self._write_frame(frame)
+        if not await self._write_frame(frame) and input_frame.audio_source_spans:
+            input_frame.audio_source_spans = ()
 
-        # Simulate audio playback with a sleep.
-        await self._write_audio_sleep()
+        # A caller interruption during pacing must not hide a successful
+        # socket write. Deliver source receipts downstream before sleeping.
+        if not input_frame.audio_source_spans:
+            await self._write_audio_sleep()
 
         return True
 
-    async def _write_frame(self, frame: Frame):
-        """Serialize and send a frame through the WebSocket."""
+    async def _after_tracked_audio_write(self) -> None:
+        await self._write_audio_sleep()
+
+    async def _send_payload(self, payload: str | bytes, frame: Frame) -> bool:
+        sent = await self._client.send(payload)
+        timeout = self._params.audio_out_drain_timeout
+        timer = self._drain_timer
+        if (
+            sent
+            and timer
+            and timeout
+            and not timer.expired()
+            and isinstance(frame, OutputAudioRawFrame)
+        ):
+            timer.reschedule(asyncio.get_running_loop().time() + timeout)
+        return sent
+
+    async def _write_frame(self, frame: Frame) -> bool:
+        """Return whether this frame's entire serialized payload reached the socket."""
         if self._client.is_closing or not self._client.is_connected:
-            return
+            return False
 
         if not self._params.serializer:
-            return
+            return False
 
         try:
             payload = await self._params.serializer.serialize(frame)
@@ -507,15 +561,20 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
                     self._audio_send_buffer.extend(bytes(payload))
 
                     # Send only full frames; keep remainder for the next call.
+                    sent = True
                     while len(self._audio_send_buffer) >= packet_bytes:
                         chunk = bytes(self._audio_send_buffer[:packet_bytes])
                         del self._audio_send_buffer[:packet_bytes]
-                        await self._client.send(chunk)
-                    return
+                        if not await self._send_payload(chunk, frame):
+                            sent = False
+                    # The serializer may encode or compress its input. Only
+                    # acknowledge a frame whose entire payload was written.
+                    return sent and not self._audio_send_buffer
 
-                await self._client.send(payload)
+                return await self._send_payload(payload, frame)
         except Exception as e:
             logger.error(f"{self} exception sending data: {e.__class__.__name__} ({e})")
+        return False
 
     async def _write_audio_sleep(self):
         """Simulate audio playback timing with appropriate delays."""
@@ -573,7 +632,9 @@ class FastAPIWebsocketTransport(BaseTransport):
             on_session_timeout=self._on_session_timeout,
         )
 
-        self._client = FastAPIWebsocketClient(websocket, self._callbacks)
+        self._client = FastAPIWebsocketClient(
+            websocket, self._callbacks, close_on_stop=params.close_on_stop
+        )
 
         self._input = FastAPIWebsocketInputTransport(
             self, self._client, self._params, name=self._input_name
