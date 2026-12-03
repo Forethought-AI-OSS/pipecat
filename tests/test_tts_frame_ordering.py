@@ -1644,12 +1644,10 @@ async def test_word_recovery_requires_audio_and_clean_context_completion(complet
     if clean_end:
         expected.append(("Remaining text.", None))
     assert [(frame.text, frame.word_start_time_ns) for frame in words] == expected
-    flushes = [
-        frame.context_id
-        for frame in down
-        if isinstance(frame, TTSStoppedFrame) and frame.flush_audio
+    stops = [frame for frame in down if isinstance(frame, TTSStoppedFrame)]
+    assert [(stop.context_id, stop.flush_audio) for stop in stops] == [
+        (words[0].context_id, clean_end)
     ]
-    assert flushes == ([words[0].context_id] if clean_end else [])
     assert {frame.context_id for frame in down if isinstance(frame, TTSAudioRawFrame)} == {
         words[0].context_id
     }

@@ -1571,10 +1571,10 @@ class TTSService(AIService):
 
         completed_audio = clean_end and timestamps_started and not failed
         await self._apply_force_complete(context_id, recover_text=completed_audio)
-        flush_audio = self._context_word_recovery and completed_audio
-        if pending_stop or should_push_stop_frame or flush_audio:
+        tracked_audio = self._context_word_recovery and timestamps_started
+        if pending_stop or should_push_stop_frame or tracked_audio:
             stop = pending_stop or TTSStoppedFrame(context_id=context_id)
-            stop.flush_audio = flush_audio
+            stop.flush_audio = self._context_word_recovery and completed_audio
             if pending_stop and not stop.pts:
                 stop.pts = self._word_last_pts
             await self.push_frame(stop)
